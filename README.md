@@ -13,6 +13,7 @@ Start with a dry run. It changes nothing.
 python3 deduplicator.py /Volumes/MyShare
 ```
 
+The dry run ends with a rough time estimate and the command to run next.
 Read the log. Then, if the results are what you expect:
 
 ```bash
@@ -22,6 +23,7 @@ python3 deduplicator.py /Volumes/MyShare --apply
 | Option | Meaning |
 | --- | --- |
 | `--apply` | Delete copies and restore dates. Without it, report only. |
+| `--plan [FILE]` | Dry run: save a plan. With `--apply`: use the plan in FILE. |
 | `--log FILE` | Log file. Default: `~/Library/Logs/deduplicator/`. |
 | `--pause SECONDS` | Rest after each folder and batch. Default 0.5. |
 | `--batch FILES` | Also rest after this many files. Default 100, 0 disables. |
@@ -29,6 +31,35 @@ python3 deduplicator.py /Volumes/MyShare --apply
 | `--no-progress` | Hide the progress line. |
 
 Exit status: 0 success, 1 some files failed, 2 could not run, 130 interrupted.
+
+## Large or slow folders: use a plan
+
+A direct run reads every pair again when you add `--apply`. On a large network
+share, save a plan during the dry run instead:
+
+```bash
+python3 deduplicator.py /Volumes/MyShare --plan
+```
+
+The dry run prints the command that applies it. Applying a plan does not scan
+again, and checks only the size, date and resource fork of each file. A file
+that changed since the dry run is compared in full. Duplicates created after
+the dry run are left for the next run.
+
+This trusts that a file with the same size and date has the same content. For
+the strongest check, run without a plan.
+
+## Files it writes
+
+Plans and logs go to `~/Library/Logs/deduplicator/`, never to the folder being
+cleaned. Each is named for the target folder, time and process, so runs do not
+share files.
+
+| File | Cleanup |
+| --- | --- |
+| Plan | Removed after an `--apply` that skipped and failed nothing. |
+| Dry-run log | Safe to delete. |
+| `--apply` log | Keep it: it is the only record of what was removed. |
 
 ## What gets deleted
 

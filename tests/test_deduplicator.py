@@ -1,6 +1,7 @@
 """Tests run only against temporary folders."""
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -272,6 +273,156 @@ class RunTests(unittest.TestCase):
         _, real = self.run_tool("--apply")
         self.assertIn("dates to restore: 1", dry)
         self.assertIn("dates restored: 1", real)
+
+    def make_plan(self):
+        plan = self.base / "run.plan"
+        self.run_tool("--plan", str(plan))
+        return plan
+
+    def test_plan_is_applied_without_reading_content_again(self):
+        original = self.make("d/a.txt")
+        copy = self.make("d/a (1).txt", mtime=OLD)
+        self.make("d/a (1) (1).txt", mtime=OLD + 100)
+        self.make("._x", "meta")
+        self.make("x")
+        self.make("x (1)")
+        side = self.make("._x (1)", "meta")
+        plan = self.make_plan()
+        self.assertTrue(plan.exists())
+        with mock.patch.object(deduplicator.Deduplicator, "checksum",
+                               side_effect=AssertionError("content was read")):
+            status, out = self.run_tool("--apply", "--plan", str(plan))
+        self.assertEqual(status, 0)
+        self.assertFalse(copy.exists())
+        self.assertFalse(side.exists())
+        self.assertEqual(original.stat().st_mtime, OLD)
+        self.assertIn("deleted: 4", out)
+        self.assertIn("compared again: 0", out)
+        self.assertFalse(plan.exists(), "a used-up plan is removed")
+
+    def test_changed_files_are_compared_again(self):
+        self.make("a.txt", "AAAA")
+        edited = self.make("a (1).txt", "AAAA")
+        original = self.make("b.txt", "AAAA")
+        other = self.make("b (1).txt", "AAAA")
+        plan = self.make_plan()
+        edited.write_text("BBBB")
+        original.write_text("CCCC")
+        _, out = self.run_tool("--apply", "--plan", str(plan))
+        self.assertEqual(edited.read_text(), "BBBB")
+        self.assertTrue(other.exists())
+        self.assertIn("compared again: 2", out)
+
+    def test_plan_leaves_new_duplicates_alone(self):
+        self.make("a.txt")
+        self.make("a (1).txt")
+        plan = self.make_plan()
+        self.make("b.txt")
+        new = self.make("b (1).txt")
+        self.run_tool("--apply", "--plan", str(plan))
+        self.assertTrue(new.exists())
+
+    def test_plan_for_another_folder_is_refused(self):
+        self.make("a.txt")
+        copy = self.make("a (1).txt")
+        plan = self.make_plan()
+        data = json.loads(plan.read_text())
+        data["root"] = str(self.base / "elsewhere")
+        plan.write_text(json.dumps(data))
+        status, _ = self.run_tool("--apply", "--plan", str(plan))
+        self.assertEqual(status, 2)
+        self.assertTrue(copy.exists())
+        self.assertTrue(plan.exists())
+
+    def test_tampered_plan_cannot_reach_other_files(self):
+        self.make("a.txt")
+        self.make("a (1).txt")
+        plan = self.make_plan()
+        good = json.loads(plan.read_text())
+        outside = self.base / "keep.txt"
+        outside.write_text("same")
+        for folder, name in (("..", "a (1).txt"), ("/tmp", "a (1).txt"),
+                             (".", "a.txt"), (".", "../keep.txt")):
+            with self.subTest(folder=folder, name=name):
+                bad = json.loads(json.dumps(good))
+                bad["folders"][0]["path"] = folder
+                bad["folders"][0]["units"][0][0]["name"] = name
+                plan.write_text(json.dumps(bad))
+                status, _ = self.run_tool("--apply", "--plan", str(plan))
+                self.assertEqual(status, 2)
+        self.assertTrue(outside.exists())
+        self.assertTrue((self.root / "a.txt").exists())
+
+    def test_folder_replaced_by_a_link_is_skipped(self):
+        self.make("d/a.txt")
+        self.make("d/a (1).txt")
+        plan = self.make_plan()
+        moved = self.base / "moved"
+        (self.root / "d").rename(moved)
+        (self.root / "d").symlink_to(moved)
+        self.run_tool("--apply", "--plan", str(plan))
+        self.assertTrue((moved / "a (1).txt").exists())
+
+    def test_stale_plan_is_not_trusted_after_our_date_change(self):
+        original = self.make("a.txt", "AAAA")
+        newer = self.make("a (1) (1).txt", "AAAA")
+        only_old = self.make("a (1).txt", "AAAA")
+        plan = self.make_plan()
+        for path, mtime in ((original, NEW + 100), (newer, OLD)):
+            path.write_text("BBBB")
+            os.utime(path, (mtime, mtime))
+        self.run_tool("--apply", "--plan", str(plan))
+        self.assertEqual(only_old.read_text(), "AAAA")
+
+    def test_exclude_applies_to_a_plan(self):
+        self.make("keep/a.txt")
+        copy = self.make("keep/a (1).txt")
+        plan = self.make_plan()
+        self.run_tool("--apply", "--plan", str(plan), "--exclude", "keep")
+        self.assertTrue(copy.exists())
+        self.assertTrue(plan.exists(), "something was skipped")
+
+    def test_rerun_removes_a_sidecar_left_by_an_interrupted_run(self):
+        self.make("x")
+        copy = self.make("x (1)")
+        self.make("._x", "meta")
+        side = self.make("._x (1)", "meta")
+        plan = self.make_plan()
+        copy.unlink()
+        status, _ = self.run_tool("--apply", "--plan", str(plan))
+        self.assertEqual(status, 0)
+        self.assertFalse(side.exists())
+
+    def test_dry_run_gives_estimate_and_command(self):
+        self.make("a.txt")
+        self.make("a (1).txt")
+        _, direct = self.run_tool("--exclude", "x y")
+        self.assertIn("run time estimate: under a minute", direct)
+        self.assertIn("run this script:", direct)
+        self.assertIn("--apply --pause 0 --exclude 'x y'", direct)
+        _, planned = self.run_tool("--plan", str(self.base / "p.plan"))
+        self.assertIn("--apply --plan", planned)
+
+    def test_nothing_to_apply(self):
+        self.make("a.txt")
+        _, out = self.run_tool()
+        self.assertIn("nothing to apply", out)
+        self.assertNotIn("run this script", out)
+
+    def test_apply_needs_a_named_plan(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            deduplicator.parse_args([str(self.root), "--apply", "--plan"])
+
+    def test_existing_plan_is_not_overwritten(self):
+        plan = self.base / "run.plan"
+        plan.write_text("mine")
+        status, _ = self.run_tool("--plan", str(plan))
+        self.assertEqual(status, 2)
+        self.assertEqual(plan.read_text(), "mine")
+
+    def test_default_names_are_per_target_and_process(self):
+        name = deduplicator.default_path(Path("/x/My Share"), ".plan").name
+        self.assertRegex(name, rf"^My_Share-\d{{8}}-\d{{6}}-{os.getpid()}\.plan$")
 
     def test_missing_root(self):
         with redirect_stderr(io.StringIO()):
