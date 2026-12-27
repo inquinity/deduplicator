@@ -79,6 +79,13 @@ NAS recycle and snapshot folders are not entered. Folders are never removed.
 Before a copy is deleted, the original's modification date is set to the
 earlier of the two. If the date cannot be set, the copy is kept.
 
+## Locked files
+
+A locked file (`uchg`, Finder's Locked box, or read-only on an SMB share)
+cannot be deleted. The dry run counts locked copies. `--apply` locks the
+original, then unlocks and deletes the copy. A copy that is kept is not
+unlocked, and the lock is put back if the delete fails.
+
 ## Progress
 
 The folders are scanned first, then verified and cleaned:

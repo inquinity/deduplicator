@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -427,6 +428,113 @@ class RunTests(unittest.TestCase):
     def test_missing_root(self):
         with redirect_stderr(io.StringIO()):
             self.assertEqual(deduplicator.main([str(self.base / "nope")]), 2)
+
+
+@unittest.skipUnless(hasattr(os, "chflags"), "file locks need macOS or BSD")
+class LockTests(unittest.TestCase):
+    setUp_base = RunTests.setUp
+    make = RunTests.make
+    run_tool = RunTests.run_tool
+
+    def setUp(self):
+        self.setUp_base()
+        self.addCleanup(self.unlock_all)  # or the folder cannot be removed
+
+    def unlock_all(self):
+        for path in self.base.rglob("*"):
+            os.chflags(path, 0)
+
+    def lock(self, path):
+        os.chflags(path, stat.UF_IMMUTABLE)
+
+    def locked(self, path):
+        return bool(path.stat().st_flags & stat.UF_IMMUTABLE)
+
+    def test_dry_run_reports_locks_and_changes_nothing(self):
+        original = self.make("a.txt")
+        copy = self.make("a (1).txt")
+        self.lock(copy)
+        _, out = self.run_tool()
+        self.assertIn("locked copies: 1", out)
+        self.assertTrue(self.locked(copy))
+        self.assertFalse(self.locked(original))
+
+    def test_locked_copy_is_deleted_and_the_lock_moves_to_the_original(self):
+        original = self.make("a.txt")
+        copy = self.make("a (1).txt", mtime=OLD)
+        self.lock(copy)
+        status, out = self.run_tool("--apply")
+        self.assertEqual(status, 0, out)
+        self.assertFalse(copy.exists())
+        self.assertTrue(self.locked(original))
+        self.assertEqual(original.stat().st_mtime, OLD)
+
+    def test_already_locked_original_still_gets_the_date(self):
+        original = self.make("a.txt")
+        self.make("a (1).txt", mtime=OLD)
+        self.lock(original)
+        status, out = self.run_tool("--apply")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(original.stat().st_mtime, OLD)
+        self.assertTrue(self.locked(original))
+
+    def test_locked_copy_that_differs_stays_locked(self):
+        original = self.make("a.txt", "one")
+        copy = self.make("a (1).txt", "two")
+        self.lock(copy)
+        self.run_tool("--apply")
+        self.assertTrue(self.locked(copy))
+        self.assertFalse(self.locked(original))
+
+    def test_lock_is_restored_when_delete_fails(self):
+        self.make("a.txt")
+        copy = self.make("a (1).txt")
+        self.lock(copy)
+        with mock.patch.object(deduplicator.os, "unlink", side_effect=OSError("refused")):
+            status, _ = self.run_tool("--apply")
+        self.assertEqual(status, 1)
+        self.assertTrue(self.locked(copy))
+        self.assertFalse(self.locked(self.root / "a.txt"))
+
+    def test_interrupt_puts_the_locks_back(self):
+        original = self.make("a.txt")
+        copy = self.make("a (1).txt")
+        self.lock(copy)
+        with mock.patch.object(deduplicator.os, "unlink", side_effect=KeyboardInterrupt):
+            status, _ = self.run_tool("--apply")
+        self.assertEqual(status, 130)
+        self.assertTrue(self.locked(copy))
+        self.assertFalse(self.locked(original))
+
+    def test_locked_original_is_relocked_if_checking_the_unlock_fails(self):
+        original = self.make("a.txt")
+        self.make("a (1).txt", mtime=OLD)
+        self.lock(original)
+        real = deduplicator.set_locked
+
+        def fail_after_unlocking(path, locked):
+            real(path, locked)
+            if not locked:
+                raise OSError("timed out")
+
+        with mock.patch.object(deduplicator, "set_locked", fail_after_unlocking):
+            self.run_tool("--apply")
+        self.assertTrue(self.locked(original))
+
+    def test_two_locked_copies_with_a_plan(self):
+        original = self.make("a.txt")
+        first = self.make("a (1).txt", mtime=OLD + 100)
+        second = self.make("a (1) (1).txt", mtime=OLD)
+        self.lock(first)
+        self.lock(second)
+        plan = self.base / "p.plan"
+        self.run_tool("--plan", str(plan))
+        status, out = self.run_tool("--apply", "--plan", str(plan))
+        self.assertEqual(status, 0, out)
+        self.assertFalse(first.exists() or second.exists())
+        self.assertIn("compared again: 0", out)
+        self.assertEqual(original.stat().st_mtime, OLD)
+        self.assertTrue(self.locked(original))
 
 
 if __name__ == "__main__":

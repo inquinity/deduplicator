@@ -49,6 +49,21 @@ RECORD_FIELDS = {"name": str, "original": str, "size": int, "mtime_ns": int,
                  "original_mtime_ns": int, "sha256": str, "rsrc": str}
 
 
+LOCKED = stat.UF_IMMUTABLE  # "uchg", Finder's Locked box, SMB read-only
+
+
+def is_locked(info) -> bool:
+    return bool(getattr(info, "st_flags", 0) & LOCKED)
+
+
+def set_locked(path: str, locked: bool) -> None:
+    """Change only the lock, and confirm that the change took."""
+    flags = os.lstat(path).st_flags
+    os.chflags(path, flags | LOCKED if locked else flags & ~LOCKED)
+    if is_locked(os.lstat(path)) != locked:
+        raise OSError(f"could not {'lock' if locked else 'unlock'} {path}")
+
+
 class Abort(Exception):
     """The run cannot safely continue."""
 
@@ -210,7 +225,7 @@ class Deduplicator:
         self.batch = batch
         self.excludes = set(excludes)
         self.counts = dict.fromkeys(
-            ("deleted", "would_delete", "dated", "rechecked", "no_original", "different",
+            ("deleted", "would_delete", "dated", "locked", "rechecked", "no_original", "different",
              "gone", "skipped", "failed"), 0)
         self.folders_scanned = 0
         self.total_folders = 0
@@ -458,17 +473,28 @@ class Deduplicator:
         date_text = datetime.fromtimestamp(match.copy_stat.st_mtime).isoformat(
             sep=" ", timespec="seconds")
         detail = f"sha256={match.digest[0]}"
+        locked = is_locked(match.copy_stat)
         if not self.apply:
             if needs_date:
                 self.planned[match.original] = wanted
                 self.counts["dated"] += 1
                 self.log("WOULD-SET-DATE", match.original, date_text)
+            if locked:
+                self.counts["locked"] += 1
+                self.log("WOULD-UNLOCK", match.copy)
             self.counts["would_delete"] += 1
             self.log("WOULD-DELETE", match.copy, detail)
             return
 
         if needs_date:
-            os.utime(match.original, ns=(match.original_stat.st_atime_ns, wanted))
+            relock = is_locked(os.lstat(match.original))
+            try:
+                if relock:  # a locked file cannot be given a date
+                    set_locked(match.original, False)
+                os.utime(match.original, ns=(match.original_stat.st_atime_ns, wanted))
+            finally:
+                if relock:
+                    set_locked(match.original, True)
             after = os.lstat(match.original)
             if abs(after.st_mtime_ns - wanted) > DATE_TOLERANCE_NS:
                 raise OSError("date on the original did not change; copy kept")
@@ -481,9 +507,31 @@ class Deduplicator:
                 self.digests[match.original] = (state, cached[1])
             self.counts["dated"] += 1
             self.log("SET-DATE", match.original, date_text)
-        os.unlink(match.copy)
+        if locked:
+            self.unlock_and_delete(match)
+        else:
+            os.unlink(match.copy)
         self.counts["deleted"] += 1
         self.log("DELETED", match.copy, detail)
+
+    def unlock_and_delete(self, match: Match) -> None:
+        """Delete a locked copy, leaving its lock on the original."""
+        lock_original = not is_locked(os.lstat(match.original))
+        try:
+            if lock_original:
+                set_locked(match.original, True)
+            set_locked(match.copy, False)
+            os.unlink(match.copy)
+        except BaseException:  # including Ctrl-C: put both locks back
+            if os.path.lexists(match.copy):
+                set_locked(match.copy, True)
+                if lock_original:
+                    set_locked(match.original, False)
+            raise
+        if lock_original:
+            self.log("LOCKED-ORIGINAL", match.original)
+        self.counts["locked"] += 1
+        self.log("UNLOCKED", match.copy, "to delete it")
 
     def record(self, *matches: Match) -> None:
         """Keep what a dry run verified, for the plan."""
@@ -625,7 +673,8 @@ class Deduplicator:
         """Rough seconds that applying this dry run would take."""
         files = self.counts["would_delete"]
         per_operation = self.meta_seconds / self.meta_ops if self.meta_ops else 0.0
-        writes = files + 2 * self.counts["dated"]  # delete; set and check a date
+        # delete; set and check a date; lock the original and unlock the copy
+        writes = files + 2 * self.counts["dated"] + 4 * self.counts["locked"]
         if self.plan_path:  # per file: two lookups and two resource forks
             return self.paused_seconds + (4 * files + writes) * per_operation
         return self.scan_seconds + self.verify_seconds + writes * per_operation
@@ -639,6 +688,7 @@ class Deduplicator:
             f"copies found: {self.total_files} in {self.total_folders} folders\n"
             f"{action}: {removed}\n"
             f"{dated}: {c['dated']}\n"
+            f"locked copies: {c['locked']}\n"
             f"kept, no original: {c['no_original']}\n"
             f"kept, different: {c['different']}\n"
             f"already gone: {c['gone']}\n"
